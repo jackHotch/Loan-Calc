@@ -299,25 +299,46 @@ export class PaymentScheduleService {
     const touchedLoans = new Set<string>();
 
     for (const { active_simulation_id } of activeUsers) {
-      // The target is the first loan by payoff order that still has a balance,
-      // matching how runSimulation directs the extra payment.
-      const [target] = await this.db.query(
-        `SELECT sl.loan_id
+      const [simulation] = await this.db.query(
+        `SELECT cascade FROM simulations WHERE id = $1`,
+        [active_simulation_id],
+      );
+      if (!simulation) continue;
+
+      const simLoans = await this.db.query(
+        `SELECT sl.loan_id, l.minimum_payment,
+                COALESCE(
+                  (SELECT remaining_principal FROM payment_schedules
+                   WHERE loan_id = sl.loan_id AND is_actual = TRUE
+                   ORDER BY payment_number DESC LIMIT 1),
+                  l.starting_principal) AS current_principal
          FROM simulation_loans sl
          JOIN loans l ON l.id = sl.loan_id
          WHERE sl.simulation_id = $1
-           AND COALESCE(
-                 (SELECT remaining_principal FROM payment_schedules
-                  WHERE loan_id = sl.loan_id AND is_actual = TRUE
-                  ORDER BY payment_number DESC LIMIT 1),
-                 l.starting_principal) > 0.01
-         ORDER BY sl.payoff_order ASC
-         LIMIT 1`,
+         ORDER BY sl.payoff_order ASC`,
         [active_simulation_id],
+      );
+
+      // The target is the first loan by payoff order that still has a balance,
+      // matching how runSimulation directs the extra payment.
+      const target = simLoans.find((l) =>
+        new Decimal(l.current_principal).gt(0.01),
       );
       if (!target) continue;
 
       const loanId = target.loan_id;
+      const paidOff = simLoans.filter(
+        (l) => !new Decimal(l.current_principal).gt(0.01),
+      );
+
+      // With cascade on, runSimulation adds every paid-off loan's minimum to
+      // the extra payment pool, so the promoted amount has to carry it too.
+      const cascadeBonus: Decimal = simulation.cascade
+        ? paidOff.reduce(
+            (sum, l) => sum.plus(l.minimum_payment),
+            new Decimal(0),
+          )
+        : new Decimal(0);
 
       const dueExtras = await this.db.query(
         `UPDATE simulation_extra_payments SET applied = TRUE
@@ -331,9 +352,71 @@ export class PaymentScheduleService {
           `INSERT INTO loan_extra_payments (loan_id, amount, start_date)
            VALUES ($1, $2, $3)
            ON CONFLICT (loan_id, start_date) DO UPDATE SET amount = EXCLUDED.amount`,
-          [loanId, ep.amount, ep.start_date],
+          [loanId, new Decimal(ep.amount).plus(cascadeBonus).toNumber(), ep.start_date],
         );
         touchedLoans.add(String(loanId));
+      }
+
+      // A stepped extra payment is promoted once, onto whichever loan was the
+      // target on its start date, and keeps recurring on that loan. When that
+      // loan pays off, the simulation moves the money to the next loan the
+      // following month, but nothing due remains to promote, so the new target
+      // kept paying only its minimum until the next simulation entry came due.
+      // On a payoff, carry the simulation's active amount (plus the freed
+      // minimums) onto the new target from its next unrecorded payment. Once
+      // an entry dated after the payoff exists, this leaves it alone, so a
+      // user's correction of that amount sticks.
+      if (paidOff.length > 0) {
+        const [next] = await this.db.query(
+          `SELECT MIN(payment_date)::text AS payment_date
+           FROM payment_schedules
+           WHERE loan_id = $1 AND is_actual = FALSE`,
+          [loanId],
+        );
+        const nextPaymentDate: string | null = next?.payment_date ?? null;
+
+        const [alreadyMoved] = nextPaymentDate
+          ? await this.db.query(
+              `SELECT 1 FROM loan_extra_payments
+               WHERE loan_id = $1
+                 AND start_date > (
+                   SELECT MAX(payment_date) FROM payment_schedules
+                   WHERE loan_id = ANY($2::bigint[]) AND is_actual = TRUE
+                 )
+               LIMIT 1`,
+              [loanId, paidOff.map((l) => String(l.loan_id))],
+            )
+          : [true];
+
+        if (!alreadyMoved) {
+          const [[simExtra], [loanExtra]] = await Promise.all([
+            this.db.query(
+              `SELECT amount FROM simulation_extra_payments
+               WHERE simulation_id = $1 AND start_date <= $2::date
+               ORDER BY start_date DESC LIMIT 1`,
+              [active_simulation_id, nextPaymentDate],
+            ),
+            this.db.query(
+              `SELECT amount FROM loan_extra_payments
+               WHERE loan_id = $1 AND start_date <= $2::date
+               ORDER BY start_date DESC LIMIT 1`,
+              [loanId, nextPaymentDate],
+            ),
+          ]);
+
+          const desired = new Decimal(simExtra?.amount ?? 0).plus(cascadeBonus);
+          const current = new Decimal(loanExtra?.amount ?? 0);
+
+          if (!desired.eq(current)) {
+            await this.db.query(
+              `INSERT INTO loan_extra_payments (loan_id, amount, start_date)
+               VALUES ($1, $2, $3::date)
+               ON CONFLICT (loan_id, start_date) DO UPDATE SET amount = EXCLUDED.amount`,
+              [loanId, desired.toNumber(), nextPaymentDate],
+            );
+            touchedLoans.add(String(loanId));
+          }
+        }
       }
 
       const dueLumps = await this.db.query(
